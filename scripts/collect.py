@@ -1,79 +1,202 @@
 #!/usr/bin/env python3
-"""Collect today's calendar events + unread email candidates for the daily brief.
+"""Collect today's calendar events (from ICS feeds) + unread email candidates.
 
-Prints a JSON object to stdout:
-  {
-    "date": "2026-12-11",
-    "weekday": "Friday",
-    "calendar": {"events": [...], "error": null}   # error set if unavailable
-    "unread_emails": [ {id, from, subject, date, has_attachment}, ... ]
-  }
+Calendar config: ~/.hermes/brief-calendars.json (override with $BRIEF_CAL_CONFIG)
+  {"calendars": [{"name": "Personal", "url": "https://.../basic"}, ...]}
+URLs may be http(s), file://, or plain local paths (for testing).
+Events are expanded (RRULE) for the current local day.
+
+Prints JSON to stdout:
+  {date, weekday, calendar: {events: [...], error: null|str}, unread_emails: [...], email_error}
 """
 import json
+import os
 import subprocess
-from datetime import date, timedelta
+import urllib.request
+from datetime import date, datetime, time, timedelta
 
-CALENDAR_SCRIPT = r'''
-set now to current date
-set todayStart to now - (time of now)
-set tomorrowStart to todayStart + 1 * days
-tell application "Calendar"
-    set output to ""
-    repeat with c in calendars
-        try
-            set theEvents to (every event of c whose start date < tomorrowStart and end date > todayStart)
-            repeat with e in theEvents
-                set loc to ""
-                try
-                    set loc to location of e
-                end try
-                set s to ((start date of e) as «class isot») as string
-                set en to ((end date of e) as «class isot») as string
-                set output to output & (summary of e) & "||" & s & "||" & en & "||" & loc & linefeed
-            end repeat
-        end try
-    end repeat
-end tell
-return output
-'''
+LOCAL_TZ = datetime.now().astimezone().tzinfo
+CONFIG_PATH = os.environ.get(
+    "BRIEF_CAL_CONFIG",
+    os.path.expanduser("~/.hermes/brief-calendars.json"),
+)
+
+# ---------------------------------------------------------------- calendar --
+
+def _fetch(url):
+    if url.startswith("file://"):
+        url = url[7:]
+    elif "://" not in url:
+        url = os.path.abspath(os.path.expanduser(url))
+    if url.startswith(("http://", "https://")):
+        req = urllib.request.Request(url, headers={"User-Agent": "hermes-daily-brief/1.0"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return r.read()
+    with open(url, "rb") as fh:
+        return fh.read()
+
+
+def _to_date(val):
+    """Normalize a icalendar dt prop value to (datetime, is_date_only)."""
+    if isinstance(val, datetime):
+        return val, False
+    if isinstance(val, date):
+        return datetime.combine(val, time.min, tzinfo=LOCAL_TZ), True
+    return None, False
+
+
+def _event_occurrences_today(event, day_start, day_end, override_keys=frozenset()):
+    """Return list of (start, end, all_day) for this VEVENT overlapping today.
+
+    override_keys: set of (uid, naive_local_start) — original occurrences that
+    have been individually modified (RECURRENCE-ID) elsewhere and must be skipped.
+    """
+    from dateutil.rrule import rrulestr
+
+    dtstart_prop = event.get("dtstart")
+    if dtstart_prop is None:
+        return []
+    dtstart, is_date = _to_date(dtstart_prop.dt)
+    if dtstart is None:
+        return []
+    if dtstart.tzinfo is None:
+        dtstart = dtstart.replace(tzinfo=LOCAL_TZ)
+
+    # End: DTEND, else DURATION, else start (all-day → +1 day).
+    dtend = None
+    dtend_prop = event.get("dtend")
+    if dtend_prop is not None and dtend_prop.dt is not None:
+        dtend, _ = _to_date(dtend_prop.dt)
+        if dtend is not None and dtend.tzinfo is None:
+            dtend = dtend.replace(tzinfo=LOCAL_TZ)
+    dur = event.get("duration")
+    if dur is not None:
+        dtend = dtstart + dur.dt
+    if dtend is None:
+        dtend = dtstart + timedelta(days=1 if is_date else 0)
+
+    # Modified single instance of a recurring series → treat as standalone.
+    if event.get("recurrence-id") is not None:
+        if dtstart < day_end and dtend > day_start:
+            return [(dtstart, dtend, is_date)]
+        return []
+
+    rrule_prop = event.get("rrule")
+    if rrule_prop is None:
+        if dtstart < day_end and dtend > day_start:  # one-off overlapping today
+            return [(dtstart, dtend, is_date)]
+        return []
+
+    # Recurring: expand within today's window.
+    try:
+        rule = rrulestr(rrule_prop.to_ical().decode("utf-8"), dtstart=dtstart)
+    except Exception:
+        if dtstart < day_end and dtend > day_start:
+            return [(dtstart, dtend, is_date)]
+        return []
+
+    exdates = set()
+    exdate_prop = event.get("exdate")
+    if exdate_prop is not None:
+        dts = getattr(exdate_prop, "dts", None)
+        if dts is None:
+            dts = exdate_prop.dt if isinstance(exdate_prop.dt, list) else [exdate_prop.dt]
+        for ex in dts:
+            ex_val, _ = _to_date(getattr(ex, "dt", ex))
+            if ex_val is not None:
+                exdates.add(ex_val.astimezone(LOCAL_TZ).replace(tzinfo=None))
+
+    out = []
+    uid = str(event.get("uid") or "")
+    for occ in rule.between(day_start, day_end - timedelta(microseconds=1), inc=True):
+        naive = occ.astimezone(LOCAL_TZ).replace(tzinfo=None)
+        if naive in exdates:
+            continue
+        if (uid, naive) in override_keys:
+            continue
+        occ_end = occ + (dtend - dtstart)
+        if occ_end <= day_start or occ >= day_end:
+            continue
+        out.append((occ, occ_end, is_date))
+    return out
 
 
 def get_calendar():
+    """Read configured ICS feeds and return events overlapping today."""
+    if not os.path.exists(CONFIG_PATH):
+        return {"events": [],
+                "error": f"no calendar feeds configured ({CONFIG_PATH})"}
     try:
-        r = subprocess.run(
-            ["osascript", "-e", CALENDAR_SCRIPT],
-            capture_output=True, text=True, timeout=90,
-        )
-    except subprocess.TimeoutExpired:
-        return {"events": [], "error": "Calendar.app timed out"}
-    if r.returncode != 0:
-        err = r.stderr.strip()
-        if "-1743" in err or "Not authorised" in err:
-            return {"events": [], "error": "Calendar permission not granted"}
-        return {"events": [], "error": f"Calendar.app error: {err}"}
-    events, seen = [], set()
-    for line in r.stdout.strip().splitlines():
-        if not line.strip():
-            continue
-        parts = [p.strip() for p in line.split("||")]
-        if len(parts) < 3:
-            continue
-        summary, start, end = parts[0], parts[1], parts[2]
-        location = parts[3] if len(parts) > 3 else ""
-        key = (summary, start)
-        if key in seen:
-            continue
-        seen.add(key)
-        events.append({
-            "summary": summary,
-            "start": start,
-            "end": end,
-            "location": location,
-            "all_day": "T00:00" in start,
-        })
-    events.sort(key=lambda e: e["start"])
-    return {"events": events, "error": None}
+        with open(CONFIG_PATH) as fh:
+            cfg = json.load(fh)
+    except (json.JSONDecodeError, OSError) as exc:
+        return {"events": [], "error": f"cannot read calendar config: {exc}"}
 
+    feeds = cfg.get("calendars") or []
+    if not feeds:
+        return {"events": [], "error": "calendar config has no feeds"}
+
+    from icalendar import Calendar
+
+    now = datetime.now(LOCAL_TZ)
+    day_start = datetime.combine(now.date(), time.min, tzinfo=LOCAL_TZ)
+    day_end = day_start + timedelta(days=1)
+
+    events, errors = [], []
+    seen = set()
+    for feed in feeds:
+        name = feed.get("name") or feed.get("url", "?")
+        url = feed.get("url", "")
+        try:
+            raw = _fetch(url)
+            cal = Calendar.from_ical(raw)
+        except Exception as exc:
+            errors.append(f"{name}: {type(exc).__name__}: {str(exc)[:120]}")
+            continue
+        count = 0
+        # Pass 1: collect individually-modified instances (RECURRENCE-ID) so the
+        # original series occurrences they replace can be suppressed.
+        override_keys = set()
+        for component in cal.walk("VEVENT"):
+            rid = component.get("recurrence-id")
+            if rid is not None and rid.dt is not None and isinstance(rid.dt, datetime):
+                uid = str(component.get("uid") or "")
+                val = rid.dt
+                if val.tzinfo is None:
+                    val = val.replace(tzinfo=LOCAL_TZ)
+                override_keys.add((uid, val.astimezone(LOCAL_TZ).replace(tzinfo=None)))
+        # Pass 2: emit today's occurrences.
+        for component in cal.walk("VEVENT"):
+            for start, end, all_day in _event_occurrences_today(
+                component, day_start, day_end, override_keys
+            ):
+                summary = str(component.get("summary") or "(no title)")
+                location = str(component.get("location") or "")
+                key = (summary, start.isoformat())
+                if key in seen:
+                    continue
+                seen.add(key)
+                if all_day:
+                    start_s, end_s = start.date().isoformat(), end.date().isoformat()
+                else:
+                    start_s = start.astimezone(LOCAL_TZ).isoformat()
+                    end_s = end.astimezone(LOCAL_TZ).isoformat()
+                events.append({"summary": summary, "start": start_s, "end": end_s,
+                               "location": location, "all_day": all_day, "source": name})
+                count += 1
+        if count == 0:
+            errors.append(f"{name}: no events today")
+
+    events.sort(key=lambda e: e["start"])
+    error = None
+    if errors and not events:
+        error = "; ".join(errors)[:500]
+    elif errors:
+        error = "partial: " + "; ".join(errors)[:400]
+    return {"events": events, "error": error}
+
+
+# ------------------------------------------------------------------- email --
 
 def get_unread_emails(max_count=40, lookback_days=2):
     cutoff = (date.today() - timedelta(days=lookback_days)).isoformat()
@@ -95,12 +218,10 @@ def get_unread_emails(max_count=40, lookback_days=2):
     for env in data.get("envelopes", []):
         sender = env.get("from") or [{}]
         s0 = sender[0] if sender else {}
-        name = s0.get("name") or ""
-        addr = s0.get("email") or ""
         emails.append({
             "id": env.get("id"),
-            "from_name": name,
-            "from_email": addr,
+            "from_name": s0.get("name") or "",
+            "from_email": s0.get("email") or "",
             "subject": env.get("subject") or "(no subject)",
             "date": env.get("date"),
             "has_attachment": bool(env.get("has-attachment")),
